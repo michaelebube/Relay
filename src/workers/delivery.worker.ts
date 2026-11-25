@@ -1,9 +1,12 @@
 import { Worker } from "bullmq";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { workerRedisConnection } from "../config/redis";
 import { db } from "../db";
 import { deliveries, endpoints, events } from "../db/schema";
-import { scheduleDeliveryRetry } from "../modules/deliveries/deliveries.service";
+import {
+  claimDelivery,
+  scheduleDeliveryRetry,
+} from "../modules/deliveries/deliveries.service";
 import { recordDeliveryAttempt } from "../modules/deliveries/delivery-attempts.service";
 import { sendWebhookRequest } from "../modules/deliveries/http-delivery";
 import { evaluateRetryPolicy } from "../modules/deliveries/retry-policy";
@@ -14,10 +17,22 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
   async (job) => {
     const { deliveryId } = job.data;
 
-    // Step 1: Retrieve the delivery alongside its associated event and endpoint.
+    // Step 1: Atomically claim the delivery in PostgreSQL.
+    // Only ONE worker can transition a delivery into 'processing'.
+    // If another worker already claimed it (or it's already 'success' / 'failed'),
+    // `claimDelivery` returns null and this worker exits immediately.
+    const claimedDelivery = await claimDelivery(deliveryId);
+
+    if (!claimedDelivery) {
+      console.log(
+        `[Worker] Delivery ${deliveryId} could not be claimed (already claimed, completed, or not due yet). Skipping.`
+      );
+      return;
+    }
+
+    // Step 2: Load the associated event and endpoint for the claimed delivery.
     const [record] = await db
       .select({
-        delivery: deliveries,
         event: events,
         endpoint: endpoints,
       })
@@ -27,19 +42,11 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
       .where(eq(deliveries.id, deliveryId));
 
     if (!record) {
-      console.warn(`Delivery ${deliveryId} no longer exists. Skipping.`);
+      console.warn(`Delivery ${deliveryId} event or endpoint no longer exists. Skipping.`);
       return;
     }
 
-    const { delivery, event, endpoint } = record;
-
-    // Step 2: Check current state — do not re-send terminal deliveries.
-    if (delivery.status === "success" || delivery.status === "failed") {
-      console.log(
-        `Delivery ${deliveryId} already has terminal status '${delivery.status}'. Skipping.`
-      );
-      return;
-    }
+    const { event, endpoint } = record;
 
     // If the customer disabled the endpoint before delivery ran, mark it failed and stop.
     if (!endpoint.enabled) {
@@ -47,25 +54,22 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
         .update(deliveries)
         .set({
           status: "failed",
+          processingStartedAt: null,
           nextAttemptAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(deliveries.id, deliveryId));
+        .where(
+          and(
+            eq(deliveries.id, deliveryId),
+            eq(deliveries.status, "processing")
+          )
+        );
 
       console.log(
         `Endpoint ${endpoint.id} is disabled. Marking delivery ${deliveryId} as failed.`
       );
       return;
     }
-
-    // Mark delivery as currently processing.
-    await db
-      .update(deliveries)
-      .set({
-        status: "processing",
-        updatedAt: new Date(),
-      })
-      .where(eq(deliveries.id, deliveryId));
 
     // Steps 3, 4 & 5: Construct envelope, sign with HMAC-SHA256, and send HTTP POST.
     const result = await sendWebhookRequest({
@@ -90,15 +94,22 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
     });
 
     // Step 7: Update delivery status based on outcome and retry policy.
+    // Guarded with `status = 'processing'` so a 'success' delivery is never overwritten.
     if (result.success) {
       await db
         .update(deliveries)
         .set({
           status: "success",
+          processingStartedAt: null,
           nextAttemptAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(deliveries.id, deliveryId));
+        .where(
+          and(
+            eq(deliveries.id, deliveryId),
+            eq(deliveries.status, "processing")
+          )
+        );
 
       console.log(
         `[Worker] Delivery ${deliveryId} succeeded on attempt #${updatedDelivery.attemptCount} (HTTP ${result.statusCode} in ${result.durationMs}ms)`
@@ -116,10 +127,16 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
         .update(deliveries)
         .set({
           status: "retrying",
+          processingStartedAt: null,
           nextAttemptAt: retryDecision.nextAttemptAt,
           updatedAt: new Date(),
         })
-        .where(eq(deliveries.id, deliveryId));
+        .where(
+          and(
+            eq(deliveries.id, deliveryId),
+            eq(deliveries.status, "processing")
+          )
+        );
 
       await scheduleDeliveryRetry(
         deliveryId,
@@ -137,10 +154,16 @@ export const deliveryWorker = new Worker<DeliveryJobData>(
       .update(deliveries)
       .set({
         status: "failed",
+        processingStartedAt: null,
         nextAttemptAt: null,
         updatedAt: new Date(),
       })
-      .where(eq(deliveries.id, deliveryId));
+      .where(
+        and(
+          eq(deliveries.id, deliveryId),
+          eq(deliveries.status, "processing")
+        )
+      );
 
     console.error(
       `[Worker] Delivery ${deliveryId} permanently failed on attempt #${updatedDelivery.attemptCount} (${result.errorMessage}). Exhausted: ${retryDecision.exhausted}`
