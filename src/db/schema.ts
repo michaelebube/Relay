@@ -55,6 +55,7 @@ export const deliveries = pgTable('deliveries', {
   lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  processingStartedAt: timestamp('processing_started_at', { withTimezone: true }),
 }, (table) => [unique("event_endpoint_unique").on(table.eventId, table.endpointId)]
 );
 
