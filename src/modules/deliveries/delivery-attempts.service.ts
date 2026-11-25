@@ -26,7 +26,7 @@ export async function recordDeliveryAttempt(input: RecordDeliveryAttemptInput) {
 
   return await db.transaction(async (tx) => {
     // Step 1: Atomically increment attempt_count on the parent delivery row
-    // so concurrent workers can never generate the same attemptNumber.
+    // (tracks attempts within the current cycle, 1..5).
     const [updatedDelivery] = await tx
       .update(deliveries)
       .set({
@@ -41,12 +41,22 @@ export async function recordDeliveryAttempt(input: RecordDeliveryAttemptInput) {
       throw new Error(`Delivery ${input.deliveryId} not found`);
     }
 
-    // Step 2: Insert the historical attempt row using the freshly incremented attemptCount.
+    // Step 2: Calculate the next historical attemptNumber across all runs (including replays).
+    const [historyStats] = await tx
+      .select({
+        maxAttempt: sql<number>`coalesce(max(${deliveryAttempts.attemptNumber}), 0)`,
+      })
+      .from(deliveryAttempts)
+      .where(eq(deliveryAttempts.deliveryId, input.deliveryId));
+
+    const nextHistoricalAttemptNumber = Number(historyStats?.maxAttempt ?? 0) + 1;
+
+    // Step 3: Insert the historical attempt row into delivery_attempts.
     const [attempt] = await tx
       .insert(deliveryAttempts)
       .values({
         deliveryId: input.deliveryId,
-        attemptNumber: updatedDelivery.attemptCount,
+        attemptNumber: nextHistoricalAttemptNumber,
         status: attemptStatus,
         httpStatus: input.httpStatus,
         responseBody: truncateText(input.responseBody),
