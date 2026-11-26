@@ -1,3 +1,4 @@
+import { logger } from "../config/logger";
 import {
   recoverMissedDeliveries,
   recoverStaleDeliveries,
@@ -9,25 +10,31 @@ export async function runRecoveryCheck() {
   try {
     const staleCount = await recoverStaleDeliveries();
     if (staleCount > 0) {
-      console.log(
-        `[Recovery] Recovered and re-queued ${staleCount} stale 'processing' deliveries.`
+      logger.info(
+        { recoveredStaleCount: staleCount },
+        "Recovered and re-queued stale processing deliveries"
       );
     }
 
     const missedCount = await recoverMissedDeliveries();
     if (missedCount > 0) {
-      console.log(
-        `[Recovery] Enqueued ${missedCount} missed 'pending'/'retrying' deliveries.`
+      logger.info(
+        { recoveredMissedCount: missedCount },
+        "Enqueued missed pending/retrying deliveries"
       );
     }
   } catch (error) {
-    console.error("[Recovery] Error running delivery recovery:", error);
+    logger.error(
+      { errorMessage: error instanceof Error ? error.message : String(error) },
+      "Error running delivery recovery check"
+    );
   }
 }
 
 export function startRecoveryWorker() {
-  console.log(
-    `[Recovery] Delivery recovery loop started (checking every ${RECOVERY_INTERVAL_MS / 1000}s)`
+  logger.info(
+    { intervalSeconds: RECOVERY_INTERVAL_MS / 1000 },
+    "Delivery recovery loop started"
   );
   void runRecoveryCheck();
   return setInterval(runRecoveryCheck, RECOVERY_INTERVAL_MS);
