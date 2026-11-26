@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { logger } from "../../config/logger";
 import { db } from "../../db";
 import { deliveries, endpoints, endpointSubscriptions, events } from "../../db/schema";
 import { CreateEventInput } from "./events.validation";
@@ -95,9 +96,12 @@ export async function createEvent(clientId: string, data: CreateEventInput) {
     try {
       await enqueueDeliveriesForEvent(result.event.id);
     } catch (error) {
-      console.error(
-        `Failed to enqueue deliveries for event ${result.event.id}. Pending records remain in PostgreSQL for recovery:`,
-        error
+      logger.error(
+        {
+          eventId: result.event.id,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        },
+        "Failed to enqueue deliveries for event; pending records remain in PostgreSQL for recovery"
       );
     }
   }
